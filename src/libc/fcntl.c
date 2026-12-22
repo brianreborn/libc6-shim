@@ -70,15 +70,17 @@ static int shim_fcntl_impl(int fd, int cmd, va_list args) {
 
   if (cmd == LINUX_F_GETFL) {
     LOG("%s: cmd = F_GETFL", __func__);
-    int flags       = libepoll_epoll_shim_fcntl(fd, F_GETFL);
+    int flags = libepoll_epoll_shim_fcntl(fd, F_GETFL);
     LOG("%s: flags -> %#x", __func__, flags);
-
-    assert((flags & ~(LINUX_O_WRONLY | O_RDWR | O_NONBLOCK)) == 0);
 
     int linux_flags =
       (flags & O_WRONLY   ? LINUX_O_WRONLY   : 0) |
       (flags & O_RDWR     ? LINUX_O_RDWR     : 0) |
-      (flags & O_NONBLOCK ? LINUX_O_NONBLOCK : 0);
+      (flags & O_APPEND   ? LINUX_O_APPEND   : 0) |
+      (flags & O_NONBLOCK ? LINUX_O_NONBLOCK : 0) |
+      (flags & O_SYNC     ? LINUX_O_SYNC     : 0) |
+      (flags & O_ASYNC    ? LINUX_O_ASYNC    : 0) |
+      (flags & O_DIRECT   ? LINUX_O_DIRECT   : 0);
 
     return linux_flags;
   }
@@ -87,11 +89,13 @@ static int shim_fcntl_impl(int fd, int cmd, va_list args) {
     int linux_flags = va_arg(args, int);
     LOG("%s: cmd = F_SETFL, arg = 0x%x", __func__, linux_flags);
 
-    assert((linux_flags & ~(LINUX_O_RDWR | LINUX_O_NONBLOCK)) == 0);
-
+    /* F_SETFL only accepts status flags; ignore access-mode bits. */
     int flags =
-      (linux_flags & LINUX_O_RDWR     ? O_RDWR     : 0) |
-      (linux_flags & LINUX_O_NONBLOCK ? O_NONBLOCK : 0);
+      (linux_flags & LINUX_O_APPEND   ? O_APPEND   : 0) |
+      (linux_flags & LINUX_O_NONBLOCK ? O_NONBLOCK : 0) |
+      (linux_flags & LINUX_O_SYNC     ? O_SYNC     : 0) |
+      (linux_flags & LINUX_O_ASYNC    ? O_ASYNC    : 0) |
+      (linux_flags & LINUX_O_DIRECT   ? O_DIRECT   : 0);
 
     return libepoll_epoll_shim_fcntl(fd, F_SETFL, flags);
   }
@@ -158,15 +162,13 @@ static int shim_fcntl64_impl(int fd, int cmd, va_list args) {
   return shim_fcntl_impl(fd, cmd, args);
 }
 
-int shim_open_impl(const char* path, int linux_flags, va_list args) {
 
-  char* p = redirect(path);
-  if (p == NULL) {
-    errno = EACCES;
-    return -1;
+int linux_to_native_open_flags(int linux_flags) {
+  int unknown = linux_flags & ~KNOWN_LINUX_OPEN_FLAGS;
+  if (unknown) {
+    LOG("%s: dropping unknown Linux open flags 0x%x", __func__, unknown);
+    linux_flags &= KNOWN_LINUX_OPEN_FLAGS;
   }
-
-  assert((linux_flags & KNOWN_LINUX_OPEN_FLAGS) == linux_flags);
 
   int flags = 0;
 
@@ -178,16 +180,37 @@ int shim_open_impl(const char* path, int linux_flags, va_list args) {
   if (linux_flags & LINUX_O_TRUNC)     flags |= O_TRUNC;
   if (linux_flags & LINUX_O_APPEND)    flags |= O_APPEND;
   if (linux_flags & LINUX_O_NONBLOCK)  flags |= O_NONBLOCK;
+  if (linux_flags & LINUX_O_SYNC)      flags |= O_SYNC;
+  if (linux_flags & LINUX_O_ASYNC)     flags |= O_ASYNC;
+  if (linux_flags & LINUX_O_DIRECT)    flags |= O_DIRECT;
+  /* LINUX_O_LARGEFILE: no-op on FreeBSD 64-bit off_t */
   if (linux_flags & LINUX_O_DIRECTORY) flags |= O_DIRECTORY;
+  if (linux_flags & LINUX_O_NOFOLLOW)  flags |= O_NOFOLLOW;
+  /* LINUX_O_NOATIME: no direct FreeBSD equivalent; ignore */
   if (linux_flags & LINUX_O_CLOEXEC)   flags |= O_CLOEXEC;
+#ifdef O_PATH
+  if (linux_flags & LINUX_O_PATH)      flags |= O_PATH;
+#endif
 
-  if (linux_flags & LINUX_O_TMPFILE) {
-    //~ fprintf(stderr, "%s: O_TMPFILE\n", __func__);
-    return -1; // ?
+  return flags;
+}
+
+int shim_open_impl(const char* path, int linux_flags, va_list args) {
+
+  char* p = redirect(path);
+  if (p == NULL) {
+    errno = EACCES;
+    return -1;
   }
 
-  mode_t mode = 0;
+  if (linux_flags & LINUX_O_TMPFILE) {
+    errno = EOPNOTSUPP;
+    return -1;
+  }
 
+  int flags = linux_to_native_open_flags(linux_flags);
+
+  mode_t mode = 0;
   if (flags & O_CREAT) {
     mode = va_arg(args, linux_mode_t);
   }
@@ -199,6 +222,37 @@ static int shim_open64_impl(const char* path, int linux_flags, va_list args) {
   return shim_open_impl(path, linux_flags, args);
 }
 
+static int shim_openat_impl(int dirfd, const char* path, int linux_flags, va_list args) {
+
+  if (dirfd == LINUX_AT_FDCWD) {
+    dirfd = AT_FDCWD;
+  }
+
+  char* p = redirect(path);
+  if (p == NULL) {
+    errno = EACCES;
+    return -1;
+  }
+
+  if (linux_flags & LINUX_O_TMPFILE) {
+    errno = EOPNOTSUPP;
+    return -1;
+  }
+
+  int flags = linux_to_native_open_flags(linux_flags);
+
+  mode_t mode = 0;
+  if (flags & O_CREAT) {
+    mode = va_arg(args, linux_mode_t);
+  }
+
+  return openat(dirfd, p, flags, mode);
+}
+
+static int shim_openat64_impl(int dirfd, const char* path, int linux_flags, va_list args) {
+  return shim_openat_impl(dirfd, path, linux_flags, args);
+}
+
 static int shim_posix_fallocate64_impl(int fd, linux_off64_t offset, linux_off64_t len) {
   return posix_fallocate(fd, offset, len);
 }
@@ -207,6 +261,8 @@ SHIM_WRAP(fcntl);
 SHIM_WRAP(fcntl64);
 SHIM_WRAP(open);
 SHIM_WRAP(open64);
+SHIM_WRAP(openat);
+SHIM_WRAP(openat64);
 SHIM_WRAP(posix_fallocate64);
 
 static int shim_shm_open_impl(const char* path, int linux_flags, linux_mode_t mode) {
