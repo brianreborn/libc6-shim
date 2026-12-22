@@ -3,8 +3,10 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdint.h>
-#include <sys/ioctl.h>
+#include <stdlib.h>
+#include <string.h>
 #include <termios.h>
+#include <sys/ioctl.h>
 #include <sys/ttycom.h>
 #include "../../shim.h"
 
@@ -28,17 +30,6 @@ struct NvUvmInitParams
 #define LINUX_SIOCGIFCONF    0x8912
 #define LINUX_SNDCTL_SYSINFO 0x84f85801
 
-/*
- * Linux ioctl encoding (asm-generic):
- *   dir:  bits 30..31 (NONE=0, WRITE/IN=1, READ/OUT=2, R/W=3)
- *   size: bits 16..29 (14 bits)
- * FreeBSD ioctl encoding (ioccom.h):
- *   dir:  IOC_VOID=bit29, IOC_OUT=bit30, IOC_IN=bit31
- *   size: bits 16..28 (13 bits)
- * Linux IN/OUT are swapped vs FreeBSD bit sense; sizes >= 8192 set bit29 and
- * cannot be expressed. Match nvidia linux_ioctl_nvidia(): remap dir, reject
- * oversized commands.
- */
 #define LINUX_IOC_DIR(x) (((x) >> 30) & 0x0003)
 #define LINUX_IOC_LEN(x) (((x) >> 16) & 0x3fff)
 #define LINUX_IOC_GRP(x) (((x) >>  8) & 0x00ff)
@@ -57,7 +48,6 @@ static unsigned long linux_to_native_dir(int linux_dir) {
 }
 
 static int linux_to_native_req(unsigned long request, unsigned long *out) {
-  /* Same gate as nvidia linux_ioctl_nvidia(): FreeBSD size field is 13 bits. */
   if ((request & (1UL << 29)) != 0) {
     errno = EINVAL;
     return -1;
@@ -69,19 +59,69 @@ static int linux_to_native_req(unsigned long request, unsigned long *out) {
   return 0;
 }
 
+static int shim_nvidia_ioctl_debug(void)
+{
+  const char *e = getenv("SHIM_NVIDIA_IOCTL_DEBUG");
+  return e && e[0] && e[0] != '0';
+}
+
+static void shim_dump_ioctl_buf(const char *tag, unsigned long request, void *ptr)
+{
+  size_t dump_len = LINUX_IOC_LEN(request);
+  unsigned int i;
+  unsigned int *u;
+  if (!ptr)
+    return;
+  if (dump_len == 0)
+    dump_len = 16;
+  if (dump_len > 256)
+    dump_len = 256;
+  fprintf(stderr,
+          "shim_ioctl %s req=0x%lx dir=%lu len=%lu grp=0x%02lx nr=0x%02lx/%u buf=%p\n",
+          tag, request,
+          (unsigned long)LINUX_IOC_DIR(request),
+          (unsigned long)LINUX_IOC_LEN(request),
+          (unsigned long)LINUX_IOC_GRP(request),
+          (unsigned long)LINUX_IOC_CMD(request),
+          (unsigned)LINUX_IOC_CMD(request),
+          ptr);
+  u = (unsigned int *)ptr;
+  for (i = 0; i < dump_len / 4; i++) {
+    if ((i % 8) == 0)
+      fprintf(stderr, "  %04x:", i * 4);
+    fprintf(stderr, " %08x", u[i]);
+    if ((i % 8) == 7)
+      fprintf(stderr, "\n");
+  }
+  if ((dump_len / 4) % 8)
+    fprintf(stderr, "\n");
+  fflush(stderr);
+}
+
 static int shim_ioctl_impl(int fd, unsigned long request, va_list args) {
 
   int command = request & 0xffff;
   if ((command >= 0x4600 && command <= 0x46ff) || /* nvidia */
        command == 0x6d00                       || /* nvidia-modeset */
-      (command >= 0x4d00 && command <= 0x510e) || /* SOUND_MIXER_WRITE_VOLUME to SNDCTL_SYNTH_MEMAVL */
-      (command >= 0x6400 && command <= 0x64ff))   /* DRM */
+      (command >= 0x4d00 && command <= 0x510e) ||
+      (command >= 0x6400 && command <= 0x64ff))
   {
     unsigned long native;
+    void *ptr;
+    int ret;
     if (linux_to_native_req(request, &native) != 0) {
       return -1;
     }
-    return ioctl(fd, native, va_arg(args, void*));
+    ptr = va_arg(args, void*);
+    if (shim_nvidia_ioctl_debug() && LINUX_IOC_GRP(request) == 0x46) {
+      shim_dump_ioctl_buf("PRE", request, ptr);
+    }
+    ret = ioctl(fd, native, ptr);
+    if (shim_nvidia_ioctl_debug() && LINUX_IOC_GRP(request) == 0x46) {
+      fprintf(stderr, "shim_ioctl POST fd=%d ret=%d errno=%d\n", fd, ret, ret < 0 ? errno : 0);
+      shim_dump_ioctl_buf("POST", request, ptr);
+    }
+    return ret;
   }
 
   if (request == LINUX_TIOCGWINSZ) {
@@ -96,7 +136,6 @@ static int shim_ioctl_impl(int fd, unsigned long request, va_list args) {
     return ioctl(fd, FIONBIO, va_arg(args, int*));
   }
 
-  /* isatty() probes; ENOTTY is the expected Linux result on non-ttys. */
   if (request == LINUX_TCGETS) {
     return ioctl(fd, TIOCGETA, va_arg(args, void*));
   }
@@ -109,8 +148,6 @@ static int shim_ioctl_impl(int fd, unsigned long request, va_list args) {
     return ioctl(fd, TIOCSPGRP, va_arg(args, void*));
   }
 
-  // steamclient.so wants this, but it already calls getifaddrs,
-  // which presumably returns the same information
   if (request == LINUX_SIOCGIFCONF) {
     errno = EINVAL;
     return -1;
