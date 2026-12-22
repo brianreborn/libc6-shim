@@ -123,6 +123,8 @@ for sym in symbols.keys
 
   # Variadic execl* live in src/libc/unistd.c.
   next if %w[execl execle execlp].include?(sym)
+  # openat* live in src/libc/fcntl.c (Linux open flags).
+  next if %w[openat openat64].include?(sym)
 
   puts "// #{sym}"
 
