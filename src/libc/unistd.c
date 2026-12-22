@@ -12,6 +12,9 @@
 #include "../shim.h"
 #include "fcntl.h"
 
+extern char** shim_environ;
+extern char** environ;
+
 static int shim_chown_impl(const char* path, uid_t owner, gid_t group) {
   assert(!str_starts_with(path, "/dev/"));
   return chown(path, owner, group);
@@ -79,17 +82,105 @@ static ssize_t shim_readlink_impl(const char* path, char* buf, size_t bufsize) {
   return readlink(path, buf, bufsize);
 }
 
-//~ int shim_execl_impl(const char* path, const char* arg, va_list args) {
-  //~ UNIMPLEMENTED();
-//~ }
+static char** shim_collect_argv(const char* arg, va_list ap, size_t* out_n) {
+  size_t n = 0;
+  const char* s = arg;
+  va_list ap2;
+  va_copy(ap2, ap);
+  while (s != NULL) {
+    n++;
+    s = va_arg(ap2, const char*);
+  }
+  va_end(ap2);
 
-//~ int shim_execle_impl(const char* path, const char* arg, va_list args) {
-  //~ UNIMPLEMENTED();
-//~ }
+  char** argv = malloc((n + 1) * sizeof(char*));
+  if (argv == NULL) {
+    return NULL;
+  }
+  argv[0] = (char*)arg;
+  for (size_t i = 1; i < n; i++) {
+    argv[i] = va_arg(ap, char*);
+  }
+  argv[n] = NULL;
+  *out_n = n;
+  return argv;
+}
 
-//~ int shim_execlp_impl(const char* file, const char* arg, va_list args) {
-  //~ UNIMPLEMENTED();
-//~ }
+int shim_execl(const char* path, const char* arg, ...) {
+  va_list ap;
+  va_start(ap, arg);
+  size_t n = 0;
+  char** argv = shim_collect_argv(arg, ap, &n);
+  va_end(ap);
+  if (argv == NULL) {
+    errno = native_to_linux_errno(ENOMEM);
+    return -1;
+  }
+
+  const char* p = redirect(path);
+  if (p == NULL) {
+    free(argv);
+    errno = native_to_linux_errno(EACCES);
+    return -1;
+  }
+
+  execve(p, argv, shim_environ != NULL ? shim_environ : environ);
+  int err = errno;
+  free(argv);
+  errno = native_to_linux_errno(err);
+  return -1;
+}
+
+int shim_execle(const char* path, const char* arg, ...) {
+  va_list ap;
+  va_start(ap, arg);
+  size_t n = 0;
+  char** argv = shim_collect_argv(arg, ap, &n);
+  if (argv == NULL) {
+    va_end(ap);
+    errno = native_to_linux_errno(ENOMEM);
+    return -1;
+  }
+  // shim_collect_argv already consumed argv[1..n-1] from ap; next is the NULL, then envp.
+  (void)va_arg(ap, char*); // NULL sentinel
+  char* const* envp = va_arg(ap, char* const*);
+  va_end(ap);
+
+  const char* p = redirect(path);
+  if (p == NULL) {
+    free(argv);
+    errno = native_to_linux_errno(EACCES);
+    return -1;
+  }
+
+  execve(p, argv, envp);
+  int err = errno;
+  free(argv);
+  errno = native_to_linux_errno(err);
+  return -1;
+}
+
+int shim_execlp(const char* file, const char* arg, ...) {
+  va_list ap;
+  va_start(ap, arg);
+  size_t n = 0;
+  char** argv = shim_collect_argv(arg, ap, &n);
+  va_end(ap);
+  if (argv == NULL) {
+    errno = native_to_linux_errno(ENOMEM);
+    return -1;
+  }
+
+  execvp(file, argv);
+  int err = errno;
+  free(argv);
+  errno = native_to_linux_errno(err);
+  return -1;
+}
+
+SHIM_EXPORT(execl);
+SHIM_EXPORT(execle);
+SHIM_EXPORT(execlp);
 
 #define GLIBC_SC_PAGESIZE          30
 #define GLIBC_SC_NPROCESSORS_CONF  83

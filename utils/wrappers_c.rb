@@ -121,6 +121,9 @@ end
 
 for sym in symbols.keys
 
+  # Variadic execl* live in src/libc/unistd.c.
+  next if %w[execl execle execlp].include?(sym)
+
   puts "// #{sym}"
 
   if symbols[sym][:type] == 'fun' && !(SUBSTITUTIONS[sym.to_sym] || sym.to_sym =~ /^__libc_start_main$|setjmp/)
