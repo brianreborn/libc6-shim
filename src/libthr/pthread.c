@@ -269,8 +269,14 @@ SHIM_WRAP(pthread_mutex_timedlock);
 SHIM_WRAP(pthread_mutex_trylock);
 
 static int shim_pthread_mutex_destroy_impl(linux_pthread_mutex_t* mutex) {
-  assert(mutex->_wrapped_mutex != 0);
-  return pthread_mutex_destroy(NATIVE_MUTEX_T(mutex));
+  // glibc allows destroy of a zeroed mutex that was never locked/init'd via
+  // the lazy path. CUDA does that during cuInit.
+  if (mutex->_wrapped_mutex == 0) {
+    return 0;
+  }
+  int err = pthread_mutex_destroy(NATIVE_MUTEX_T(mutex));
+  mutex->_wrapped_mutex = 0;
+  return native_to_linux_errno(err);
 }
 
 static int shim_pthread_mutex_unlock_impl(linux_pthread_mutex_t* mutex) {
