@@ -279,7 +279,14 @@ static int shim_sigaltstack_impl(const linux_stack_t* restrict linux_ss, linux_s
     .ss_size  = linux_ss->ss_size
   };
 
-  return sigaltstack(&ss, NULL);
+  // FreeBSD returns ENOMEM when ss_size < MINSIGSTKSZ. Linux apps sometimes
+  // pass a smaller size; raise it so cuInit can install its alt stack.
+  if (!(ss.ss_flags & SS_DISABLE) && ss.ss_size > 0 && ss.ss_size < MINSIGSTKSZ) {
+    ss.ss_size = MINSIGSTKSZ;
+  }
+
+  int err = sigaltstack(&ss, NULL);
+  return err == 0 ? 0 : native_to_linux_errno(err);
 }
 
 SHIM_WRAP(sigaltstack);
